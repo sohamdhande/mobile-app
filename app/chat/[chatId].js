@@ -112,11 +112,11 @@ export default function ChatScreen() {
         createdAt: serverTimestamp(),
       });
 
-      const participants = [currentUser.uid, peerUid].filter(Boolean).sort();
+      const members = [currentUser.uid, peerUid].filter(Boolean).sort();
       await setDoc(
         doc(db, 'chats', chatId),
         {
-          participants,
+          members,
           lastMessage: trimmed,
           updatedAt: serverTimestamp(),
         },
