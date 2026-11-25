@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
-import { Slot, useRouter, useSegments } from 'expo-router';
+import { Stack, useRouter, useSegments } from 'expo-router';
 import { onAuthStateChanged } from 'firebase/auth';
+import { AppStateProvider } from '../lib/appStateContext';
 import { auth } from '../lib/firebase';
 
 export default function RootLayout() {
@@ -37,5 +38,9 @@ export default function RootLayout() {
     );
   }
 
-  return <Slot />;
+  return (
+    <AppStateProvider>
+      <Stack screenOptions={{ headerShown: false }} />
+    </AppStateProvider>
+  );
 }

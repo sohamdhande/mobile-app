@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -10,7 +10,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   addDoc,
@@ -23,6 +23,7 @@ import {
   serverTimestamp,
   setDoc,
 } from 'firebase/firestore';
+import { useAppState } from '../../lib/appStateContext';
 import { auth, db } from '../../lib/firebase';
 
 /**
@@ -43,6 +44,7 @@ export default function ChatScreen() {
     paramOtherUid ||
     (chatId ? chatId.split('_').find((id) => id !== currentUser?.uid) : undefined);
 
+  const { setActiveChatId } = useAppState();
   const [peerName, setPeerName] = useState(paramName || '');
   const [peerEmail, setPeerEmail] = useState(paramEmail || '');
   const [messages, setMessages] = useState([]);
@@ -51,6 +53,14 @@ export default function ChatScreen() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const listRef = useRef(null);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!chatId) return undefined;
+      setActiveChatId(chatId);
+      return () => setActiveChatId(null);
+    }, [chatId, setActiveChatId])
+  );
 
   useEffect(() => {
     if (peerName || !peerUid) return;
