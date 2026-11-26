@@ -25,6 +25,7 @@ import {
 } from 'firebase/firestore';
 import { useAppState } from '../../lib/appStateContext';
 import { auth, db } from '../../lib/firebase';
+import { clearDraft, loadDraft, saveDraft, saveLastChat } from '../../lib/storage';
 
 /**
  * One-on-one chat screen scoped to the deterministic pair `chatId`.
@@ -52,7 +53,36 @@ export default function ChatScreen() {
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  const [draftLoaded, setDraftLoaded] = useState(false);
   const listRef = useRef(null);
+
+  useEffect(() => {
+    if (!chatId) return;
+    let active = true;
+    loadDraft(chatId).then((savedDraft) => {
+      if (!active) return;
+      if (savedDraft) setText(savedDraft);
+      setDraftLoaded(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [chatId]);
+
+  useEffect(() => {
+    if (!chatId || !draftLoaded) return;
+    saveDraft(chatId, text);
+  }, [chatId, text, draftLoaded]);
+
+  useEffect(() => {
+    if (!chatId) return;
+    saveLastChat({
+      chatId,
+      otherUid: peerUid || '',
+      name: peerName,
+      email: peerEmail,
+    });
+  }, [chatId, peerUid, peerName, peerEmail]);
 
   useFocusEffect(
     useCallback(() => {
@@ -115,6 +145,7 @@ export default function ChatScreen() {
 
     setSending(true);
     setText('');
+    clearDraft(chatId);
     try {
       await addDoc(collection(db, 'chats', chatId, 'messages'), {
         text: trimmed,
