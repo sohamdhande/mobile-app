@@ -13,7 +13,6 @@ import {
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
-  addDoc,
   collection,
   doc,
   getDoc,
@@ -49,9 +48,9 @@ export default function ChatScreen() {
   const [peerName, setPeerName] = useState(paramName || '');
   const [peerEmail, setPeerEmail] = useState(paramEmail || '');
   const [messages, setMessages] = useState([]);
+  const [pendingMessages, setPendingMessages] = useState([]);
   const [loading, setLoading] = useState(true);
   const [text, setText] = useState('');
-  const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const [draftLoaded, setDraftLoaded] = useState(false);
   const listRef = useRef(null);
@@ -139,17 +138,14 @@ export default function ChatScreen() {
     return unsubscribe;
   }, [chatId]);
 
-  async function handleSend() {
-    const trimmed = text.trim();
-    if (!trimmed || !chatId || !currentUser?.uid || sending) return;
+  async function transmitMessage({ clientId, messageText }) {
+    if (!chatId || !currentUser?.uid) return;
 
-    setSending(true);
-    setText('');
-    clearDraft(chatId);
     try {
-      await addDoc(collection(db, 'chats', chatId, 'messages'), {
-        text: trimmed,
+      await setDoc(doc(db, 'chats', chatId, 'messages', clientId), {
+        text: messageText,
         senderId: currentUser.uid,
+        clientId,
         createdAt: serverTimestamp(),
       });
 
@@ -158,19 +154,58 @@ export default function ChatScreen() {
         doc(db, 'chats', chatId),
         {
           members,
-          lastMessage: trimmed,
+          lastMessage: messageText,
+          lastSenderId: currentUser.uid,
           updatedAt: serverTimestamp(),
         },
         { merge: true }
       );
       setError('');
     } catch {
-      setText(trimmed);
-      setError('Could not send message.');
-    } finally {
-      setSending(false);
+      setPendingMessages((prev) =>
+        prev.map((m) => (m.id === clientId ? { ...m, status: 'failed' } : m))
+      );
+      setError('Some messages failed to send. Tap a failed message to retry.');
     }
   }
+
+  async function handleSend() {
+    const trimmed = text.trim();
+    if (!trimmed || !chatId || !currentUser?.uid) return;
+
+    const clientId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    setText('');
+    clearDraft(chatId);
+
+    setPendingMessages((prev) => [
+      ...prev,
+      {
+        id: clientId,
+        clientId,
+        text: trimmed,
+        senderId: currentUser.uid,
+        status: 'sending',
+      },
+    ]);
+
+    await transmitMessage({ clientId, messageText: trimmed });
+  }
+
+  async function handleRetry(failedMsg) {
+    setPendingMessages((prev) =>
+      prev.map((m) => (m.id === failedMsg.id ? { ...m, status: 'sending' } : m))
+    );
+    await transmitMessage({
+      clientId: failedMsg.id,
+      messageText: failedMsg.text,
+    });
+  }
+
+  const syncedIds = new Set(messages.map((m) => m.clientId || m.id));
+  const displayMessages = [
+    ...messages,
+    ...pendingMessages.filter((p) => !syncedIds.has(p.id)),
+  ];
 
   function handleBack() {
     if (router.canGoBack()) {
@@ -211,10 +246,10 @@ export default function ChatScreen() {
         ) : (
           <FlatList
             ref={listRef}
-            data={messages}
+            data={displayMessages}
             keyExtractor={(item) => item.id}
             contentContainerStyle={
-              messages.length === 0 ? styles.emptyContainer : styles.messagesList
+              displayMessages.length === 0 ? styles.emptyContainer : styles.messagesList
             }
             onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: true })}
             ListEmptyComponent={
@@ -223,20 +258,34 @@ export default function ChatScreen() {
             renderItem={({ item }) => {
               const isMine = item.senderId === currentUser?.uid;
               return (
-                <View
-                  style={[
-                    styles.bubble,
-                    isMine ? styles.bubbleMine : styles.bubbleTheirs,
-                  ]}
-                >
-                  <Text
+                <View style={isMine ? styles.rowMine : styles.rowTheirs}>
+                  <View
                     style={[
-                      styles.bubbleText,
-                      isMine ? styles.bubbleTextMine : styles.bubbleTextTheirs,
+                      styles.bubble,
+                      isMine ? styles.bubbleMine : styles.bubbleTheirs,
+                      item.status === 'failed' && styles.bubbleFailed,
                     ]}
                   >
-                    {item.text}
-                  </Text>
+                    <Text
+                      style={[
+                        styles.bubbleText,
+                        isMine ? styles.bubbleTextMine : styles.bubbleTextTheirs,
+                      ]}
+                    >
+                      {item.text}
+                    </Text>
+                  </View>
+                  {isMine ? (
+                    item.status === 'failed' ? (
+                      <Pressable onPress={() => handleRetry(item)}>
+                        <Text style={styles.statusFailed}>Failed · Tap to retry</Text>
+                      </Pressable>
+                    ) : (
+                      <Text style={styles.statusText}>
+                        {item.status === 'sending' ? 'Sending...' : 'Sent'}
+                      </Text>
+                    )
+                  ) : null}
                 </View>
               );
             }}
@@ -254,10 +303,10 @@ export default function ChatScreen() {
           <Pressable
             style={[
               styles.sendButton,
-              (!text.trim() || sending) && styles.sendButtonDisabled,
+              !text.trim() && styles.sendButtonDisabled,
             ]}
             onPress={handleSend}
-            disabled={!text.trim() || sending}
+            disabled={!text.trim()}
           >
             <Text style={styles.sendButtonText}>Send</Text>
           </Pressable>
@@ -337,13 +386,33 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderRadius: 16,
   },
+  rowMine: {
+    alignItems: 'flex-end',
+  },
+  rowTheirs: {
+    alignItems: 'flex-start',
+  },
   bubbleMine: {
-    alignSelf: 'flex-end',
     backgroundColor: '#111827',
   },
   bubbleTheirs: {
-    alignSelf: 'flex-start',
     backgroundColor: '#f3f4f6',
+  },
+  bubbleFailed: {
+    backgroundColor: '#991b1b',
+  },
+  statusText: {
+    fontSize: 11,
+    color: '#6b7280',
+    marginTop: 2,
+    marginRight: 4,
+  },
+  statusFailed: {
+    fontSize: 11,
+    color: '#dc2626',
+    fontWeight: '600',
+    marginTop: 2,
+    marginRight: 4,
   },
   bubbleText: {
     fontSize: 15,
