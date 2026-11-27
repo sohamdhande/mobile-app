@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
+  Image,
   KeyboardAvoidingView,
+  Linking,
+  Modal,
   Platform,
   Pressable,
   StyleSheet,
@@ -10,6 +14,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import * as ImagePicker from 'expo-image-picker';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
@@ -22,8 +27,9 @@ import {
   serverTimestamp,
   setDoc,
 } from 'firebase/firestore';
+import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { useAppState } from '../../lib/appStateContext';
-import { auth, db } from '../../lib/firebase';
+import { auth, db, storage } from '../../lib/firebase';
 import { clearDraft, loadDraft, saveDraft, saveLastChat } from '../../lib/storage';
 
 /**
@@ -51,6 +57,8 @@ export default function ChatScreen() {
   const [pendingMessages, setPendingMessages] = useState([]);
   const [loading, setLoading] = useState(true);
   const [text, setText] = useState('');
+  const [previewUri, setPreviewUri] = useState(null);
+  const [previewCaption, setPreviewCaption] = useState('');
   const [error, setError] = useState('');
   const [draftLoaded, setDraftLoaded] = useState(false);
   const listRef = useRef(null);
@@ -138,23 +146,41 @@ export default function ChatScreen() {
     return unsubscribe;
   }, [chatId]);
 
-  async function transmitMessage({ clientId, messageText }) {
+  async function uploadImageToStorage(localUri, clientId) {
+    const response = await fetch(localUri);
+    const blob = await response.blob();
+    const storageRef = ref(storage, `chats/${chatId}/${clientId}.jpg`);
+    await uploadBytes(storageRef, blob);
+    return getDownloadURL(storageRef);
+  }
+
+  async function transmitMessage({ clientId, messageText, localImageUri, existingImageUrl }) {
     if (!chatId || !currentUser?.uid) return;
 
     try {
-      await setDoc(doc(db, 'chats', chatId, 'messages', clientId), {
-        text: messageText,
+      let imageUrl = existingImageUrl || '';
+      if (localImageUri && !imageUrl) {
+        imageUrl = await uploadImageToStorage(localImageUri, clientId);
+      }
+
+      const payload = {
+        text: messageText || '',
         senderId: currentUser.uid,
         clientId,
         createdAt: serverTimestamp(),
-      });
+      };
+      if (imageUrl) {
+        payload.imageUrl = imageUrl;
+      }
+
+      await setDoc(doc(db, 'chats', chatId, 'messages', clientId), payload);
 
       const members = [currentUser.uid, peerUid].filter(Boolean).sort();
       await setDoc(
         doc(db, 'chats', chatId),
         {
           members,
-          lastMessage: messageText,
+          lastMessage: messageText || 'Photo',
           lastSenderId: currentUser.uid,
           updatedAt: serverTimestamp(),
         },
@@ -191,6 +217,35 @@ export default function ChatScreen() {
     await transmitMessage({ clientId, messageText: trimmed });
   }
 
+  async function handleSendImage() {
+    if (!previewUri || !chatId || !currentUser?.uid) return;
+
+    const localUri = previewUri;
+    const caption = previewCaption.trim();
+    const clientId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    setPreviewUri(null);
+    setPreviewCaption('');
+
+    setPendingMessages((prev) => [
+      ...prev,
+      {
+        id: clientId,
+        clientId,
+        text: caption,
+        localImageUri: localUri,
+        senderId: currentUser.uid,
+        status: 'sending',
+      },
+    ]);
+
+    await transmitMessage({
+      clientId,
+      messageText: caption,
+      localImageUri: localUri,
+    });
+  }
+
   async function handleRetry(failedMsg) {
     setPendingMessages((prev) =>
       prev.map((m) => (m.id === failedMsg.id ? { ...m, status: 'sending' } : m))
@@ -198,7 +253,64 @@ export default function ChatScreen() {
     await transmitMessage({
       clientId: failedMsg.id,
       messageText: failedMsg.text,
+      localImageUri: failedMsg.localImageUri,
+      existingImageUrl: failedMsg.imageUrl,
     });
+  }
+
+  function showPermissionDeniedAlert(label, canAskAgain) {
+    if (!canAskAgain) {
+      Alert.alert(
+        `${label} Permission Required`,
+        `${label} access was denied. Please enable it in your device settings to share photos.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Open Settings', onPress: () => Linking.openSettings() },
+        ]
+      );
+      return;
+    }
+    Alert.alert(
+      `${label} Permission Needed`,
+      `Please allow ${label.toLowerCase()} access to share photos in chat.`
+    );
+  }
+
+  async function handlePickFromGallery() {
+    const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!permission.granted) {
+      showPermissionDeniedAlert('Photo Library', permission.canAskAgain);
+      return;
+    }
+
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ['images'],
+      allowsEditing: true,
+      quality: 0.7,
+    });
+
+    if (!result.canceled && result.assets?.[0]?.uri) {
+      setPreviewUri(result.assets[0].uri);
+      setPreviewCaption('');
+    }
+  }
+
+  async function handleTakePhoto() {
+    const permission = await ImagePicker.requestCameraPermissionsAsync();
+    if (!permission.granted) {
+      showPermissionDeniedAlert('Camera', permission.canAskAgain);
+      return;
+    }
+
+    const result = await ImagePicker.launchCameraAsync({
+      allowsEditing: true,
+      quality: 0.7,
+    });
+
+    if (!result.canceled && result.assets?.[0]?.uri) {
+      setPreviewUri(result.assets[0].uri);
+      setPreviewCaption('');
+    }
   }
 
   const syncedIds = new Set(messages.map((m) => m.clientId || m.id));
@@ -266,14 +378,23 @@ export default function ChatScreen() {
                       item.status === 'failed' && styles.bubbleFailed,
                     ]}
                   >
-                    <Text
-                      style={[
-                        styles.bubbleText,
-                        isMine ? styles.bubbleTextMine : styles.bubbleTextTheirs,
-                      ]}
-                    >
-                      {item.text}
-                    </Text>
+                    {item.imageUrl || item.localImageUri ? (
+                      <Image
+                        source={{ uri: item.imageUrl || item.localImageUri }}
+                        style={styles.messageImage}
+                        resizeMode="cover"
+                      />
+                    ) : null}
+                    {item.text ? (
+                      <Text
+                        style={[
+                          styles.bubbleText,
+                          isMine ? styles.bubbleTextMine : styles.bubbleTextTheirs,
+                        ]}
+                      >
+                        {item.text}
+                      </Text>
+                    ) : null}
                   </View>
                   {isMine ? (
                     item.status === 'failed' ? (
@@ -293,6 +414,12 @@ export default function ChatScreen() {
         )}
 
         <View style={styles.inputBar}>
+          <Pressable style={styles.mediaButton} onPress={handleTakePhoto}>
+            <Text style={styles.mediaButtonText}>Cam</Text>
+          </Pressable>
+          <Pressable style={styles.mediaButton} onPress={handlePickFromGallery}>
+            <Text style={styles.mediaButtonText}>Pic</Text>
+          </Pressable>
           <TextInput
             style={styles.input}
             placeholder="Type a message..."
@@ -312,6 +439,46 @@ export default function ChatScreen() {
           </Pressable>
         </View>
       </KeyboardAvoidingView>
+
+      <Modal
+        visible={Boolean(previewUri)}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setPreviewUri(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>Preview Photo</Text>
+            {previewUri ? (
+              <Image
+                source={{ uri: previewUri }}
+                style={styles.previewImage}
+                resizeMode="contain"
+              />
+            ) : null}
+            <TextInput
+              style={styles.previewInput}
+              placeholder="Add a caption (optional)..."
+              value={previewCaption}
+              onChangeText={setPreviewCaption}
+            />
+            <View style={styles.modalActions}>
+              <Pressable
+                style={styles.modalCancelButton}
+                onPress={() => {
+                  setPreviewUri(null);
+                  setPreviewCaption('');
+                }}
+              >
+                <Text style={styles.modalCancelText}>Cancel</Text>
+              </Pressable>
+              <Pressable style={styles.modalSendButton} onPress={handleSendImage}>
+                <Text style={styles.modalSendText}>Send Photo</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -457,5 +624,84 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 15,
     fontWeight: '600',
+  },
+  mediaButton: {
+    paddingHorizontal: 10,
+    paddingVertical: 10,
+    borderRadius: 18,
+    backgroundColor: '#f3f4f6',
+    borderWidth: 1,
+    borderColor: '#d1d5db',
+  },
+  mediaButtonText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#111827',
+  },
+  messageImage: {
+    width: 210,
+    height: 160,
+    borderRadius: 10,
+    marginBottom: 6,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.65)',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  modalCard: {
+    backgroundColor: '#fff',
+    borderRadius: 14,
+    padding: 16,
+  },
+  modalTitle: {
+    fontSize: 17,
+    fontWeight: '700',
+    color: '#111827',
+    marginBottom: 12,
+  },
+  previewImage: {
+    width: '100%',
+    height: 260,
+    borderRadius: 10,
+    backgroundColor: '#f3f4f6',
+    marginBottom: 12,
+  },
+  previewInput: {
+    borderWidth: 1,
+    borderColor: '#d1d5db',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 15,
+    marginBottom: 14,
+  },
+  modalActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 10,
+  },
+  modalCancelButton: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 8,
+    backgroundColor: '#f3f4f6',
+  },
+  modalCancelText: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: '#111827',
+  },
+  modalSendButton: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 8,
+    backgroundColor: '#111827',
+  },
+  modalSendText: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: '#fff',
   },
 });
